@@ -13,7 +13,7 @@ Soleil Saint-Cyr: collaborated with Soleil to strengthen understanding and optim
 
 Citations
 ---------
-I used ChatGPT to help explain C++ syntax and theory I did not understand, and to provide clarity on my ideas. Below is the link to the transcript of my chat.
+I used ChatGPT to help explain C++ syntax and theory I did not understand, and to provide clarity on my ideas. The link to the transcript of my chat is below:
 https://chatgpt.com/share/5f902eb0-e822-4468-981c-621fdd6e67a5
 
 (List any other sources consulted.)
