@@ -58,7 +58,7 @@ void* m61_malloc(size_t sz, const char* file, int line) {
 
     // Otherwise there is enough space; claim the next `sz` bytes
     void* ptr = &default_buffer.buffer[default_buffer.pos];
-    //takes care of padding so that all types get stored in memory with 16 bytes
+    //takes care of padding so that all types get stored in memory with 16 bytes/aligned to std::max_align_t
     default_buffer.pos += (sz + alignof(std::max_align_t)-1) & ~(alignof(std::max_align_t)-1);
 
     stats.nactive += 1;
