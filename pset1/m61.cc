@@ -6,6 +6,8 @@
 #include <cinttypes>
 #include <cassert>
 #include <sys/mman.h>
+#include <map>
+
 
 
 struct m61_memory_buffer {
@@ -35,28 +37,49 @@ m61_memory_buffer::~m61_memory_buffer() {
 }
 
 
-
-
 /// m61_malloc(sz, file, line)
 ///    Returns a pointer to `sz` bytes of freshly-allocated dynamic memory.
 ///    The memory is not initialized. If `sz == 0`, then m61_malloc may
 ///    return either `nullptr` or a pointer to a unique allocation.
 ///    The allocation request was made at source code location `file`:`line`.
 
+//global statistics struct to update statistics
+static m61_statistics stats = {};
+
 void* m61_malloc(size_t sz, const char* file, int line) {
     (void) file, (void) line;   // avoid uninitialized variable warnings
-    // Your code here.
-    if (default_buffer.pos + sz > default_buffer.size) {
+   //checks sz for overflow
+    if (default_buffer.pos + sz > default_buffer.size || sz > SIZE_MAX - default_buffer.pos) {
+        stats.nfail += 1;
+        stats.fail_size += sz;
         // Not enough space left in default buffer for allocation
         return nullptr;
     }
 
     // Otherwise there is enough space; claim the next `sz` bytes
     void* ptr = &default_buffer.buffer[default_buffer.pos];
-    default_buffer.pos += sz;
-    return ptr;
-}
+    //takes care of padding so that all types get stored in memory with 16 bytes
+    default_buffer.pos += (sz + alignof(std::max_align_t)-1) & ~(alignof(std::max_align_t)-1);
 
+    stats.nactive += 1;
+    stats.ntotal += 1;
+    stats.total_size += sz;
+
+    //assert(true);    
+
+    //updates heap_min value to be the smallest address (iteratively updates to minimum pointer)
+    if (stats.heap_min > uintptr_t(ptr) || stats.heap_min == 0) {
+        stats.heap_min = uintptr_t(ptr) ;
+    }
+    
+    //updates heap_max value to be the largest address (iteratively updates to maximum pointer)
+    if (stats.heap_max < uintptr_t(ptr) + sz){
+        stats.heap_max = uintptr_t(ptr) + sz; 
+    }
+
+    return ptr;
+    
+}
 
 /// m61_free(ptr, file, line)
 ///    Frees the memory allocation pointed to by `ptr`. If `ptr == nullptr`,
@@ -67,7 +90,10 @@ void* m61_malloc(size_t sz, const char* file, int line) {
 void m61_free(void* ptr, const char* file, int line) {
     // avoid uninitialized variable warnings
     (void) ptr, (void) file, (void) line;
-    // Your code here. The handout code does nothing!
+    //in free functions, if you call free(nullptr), it doesn't do anything so allocation remains active
+    if (ptr != nullptr){
+        stats.nactive -= 1;
+    }
 }
 
 
@@ -80,10 +106,25 @@ void m61_free(void* ptr, const char* file, int line) {
 
 void* m61_calloc(size_t count, size_t sz, const char* file, int line) {
     // Your code here (not needed for first tests).
+    
+    //checks if sz is bigger than the maximum size, creating overflow, leading to nullptr
+    if (count != 0 && (sz > SIZE_MAX/count)) {
+        stats.nfail +=1;
+        stats.fail_size += sz;
+        return nullptr;
+    }
+    //although memory is still allocated if count or size is 0, in this case the pointer is null
+    if (count == 0 || sz == 0) {
+        stats.ntotal+=1;
+        return nullptr;
+    }
+
+    //when count and size are nonzero, memory is allocated and calloc will return a non-null pointer
     void* ptr = m61_malloc(count * sz, file, line);
     if (ptr) {
         memset(ptr, 0, count * sz);
     }
+    
     return ptr;
 }
 
@@ -94,8 +135,6 @@ void* m61_calloc(size_t count, size_t sz, const char* file, int line) {
 m61_statistics m61_get_statistics() {
     // Your code here.
     // The handout code sets all statistics to enormous numbers.
-    m61_statistics stats;
-    memset(&stats, 255, sizeof(m61_statistics));
     return stats;
 }
 
@@ -104,7 +143,8 @@ m61_statistics m61_get_statistics() {
 ///    Prints the current memory statistics.
 
 void m61_print_statistics() {
-    m61_statistics stats = m61_get_statistics();
+    //next line not needed given stats was globally instantiated so values could be updated
+    //m61_statistics stats = m61_get_statistics();
     printf("alloc count: active %10llu   total %10llu   fail %10llu\n",
            stats.nactive, stats.ntotal, stats.nfail);
     printf("alloc size:  active %10llu   total %10llu   fail %10llu\n",
