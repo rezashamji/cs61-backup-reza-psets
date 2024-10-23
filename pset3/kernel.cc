@@ -39,15 +39,17 @@ physpageinfo physpages[NPAGES];
 [[noreturn]] void schedule();
 [[noreturn]] void run(proc* p);
 void exception(regstate* regs);
+pid_t fork();
 uintptr_t syscall(regstate* regs);
+void free_mem(x86_64_pagetable* pointer);
 void memshow();
+int syscallexit();
 
+static void process_setup(pid_t pid, const char* program_name);
 
 // kernel_start(command)
 //    Initialize the hardware and processes and start running. The `command`
 //    string is an optional string passed from the boot loader.
-
-static void process_setup(pid_t pid, const char* program_name);
 
 void kernel_start(const char* command) {
     // initialize hardware
@@ -63,10 +65,17 @@ void kernel_start(const char* command) {
     // (re-)initialize kernel page table
     for (uintptr_t addr = 0; addr < MEMSIZE_PHYSICAL; addr += PAGESIZE) {
         int perm = PTE_P | PTE_W | PTE_U;
+    
+         //confirms that this is not user accessible as it is the kernel space
+        if (addr != CONSOLE_ADDR && addr < PROC_START_ADDR)
+        {
+            perm = PTE_P | PTE_W;
+        }
         if (addr == 0) {
             // nullptr is inaccessible even to the kernel
             perm = 0;
         }
+
         // install identity mapping
         int r = vmiter(kernel_pagetable, addr).try_map(addr, perm);
         assert(r == 0); // mappings during kernel_start MUST NOT fail
@@ -119,18 +128,10 @@ void* kalloc(size_t sz) {
         return nullptr;
     }
 
+    
     int pageno = 0;
     int page_increment = 1;
-    // In the handout code, `kalloc` returns the first free page.
-    // Alternate search strategies can be faster and/or expose bugs elsewhere.
-    // This initialization returns a random free page:
-    //     int pageno = rand(0, NPAGES - 1);
-    // This initialization remembers the most-recently-allocated page and
-    // starts the search from there:
-    //     static int pageno = 0;
-    // In Step 3, you must change the allocation to use non-sequential pages.
-    // The easiest way to do this is to set page_increment to 3, but you can
-    // also set `pageno` randomly.
+    
 
     for (int tries = 0; tries != NPAGES; ++tries) {
         uintptr_t pa = pageno * PAGESIZE;
@@ -152,9 +153,18 @@ void* kalloc(size_t sz) {
 //    If `kptr == nullptr` does nothing.
 
 void kfree(void* kptr) {
-    (void) kptr;
-    assert(false /* your code here */);
+    //if there is no ptr then we do not continue
+    if (!kptr) {
+        return;
+    }
+    //otherwise decrement pages to free
+    int pagenum = (uintptr_t)kptr/PAGESIZE;
+    --physpages[pagenum].refcount;
+    if(physpages[pagenum].refcount == 0){
+        memset(kptr, 0, PAGESIZE);
+    }
 }
+
 
 
 // process_setup(pid, program_name)
@@ -166,29 +176,47 @@ void process_setup(pid_t pid, const char* program_name) {
     init_process(&ptable[pid], 0);
 
     // initialize process page table
-    ptable[pid].pagetable = kernel_pagetable;
+    ptable[pid].pagetable = kalloc_pagetable();
+    vmiter kernel_copy(kernel_pagetable, 0);
+    vmiter process_copy(ptable[pid].pagetable, 0);
+    //kernel mappings copied to each process to help implement process isolation and access to kernel information
+    for (; kernel_copy.va() < PROC_START_ADDR; process_copy += PAGESIZE, kernel_copy += PAGESIZE) {
+        process_copy.map(kernel_copy.pa(), kernel_copy.perm());
+    }
 
     // obtain reference to program image
     // (The program image models the process executable.)
     program_image pgm(program_name);
 
+
+//set up the process pagetables, the mappings, pages, and load up the pages with the program image
     // allocate and map process memory as specified in program image
+    // `a` is the process virtual address for the next code/data page
+            
     for (auto seg = pgm.begin(); seg != pgm.end(); ++seg) {
         for (uintptr_t a = round_down(seg.va(), PAGESIZE);
              a < seg.va() + seg.size();
              a += PAGESIZE) {
-            // `a` is the process virtual address for the next code/data page
-            // (The handout code requires that the corresponding physical
-            // address is currently free.)
-            assert(physpages[a / PAGESIZE].refcount == 0);
-            ++physpages[a / PAGESIZE].refcount;
+            
+            vmiter space(ptable[pid].pagetable, a);
+            void* physical_add = kalloc(PAGESIZE);
+            assert(physical_add);
+            //updates permissions to give writable segments the write permission
+            if (seg.writable()){
+                space.map(physical_add, PTE_P | PTE_U | PTE_W);
+            }
+            else {
+                space.map(physical_add, PTE_P| PTE_U);
+            }
         }
     }
 
+
     // copy instructions and data from program image into process memory
     for (auto seg = pgm.begin(); seg != pgm.end(); ++seg) {
-        memset((void*) seg.va(), 0, seg.size());
-        memcpy((void*) seg.va(), seg.data(), seg.data_size());
+        vmiter segments(ptable[pid].pagetable, round_down(seg.va(), PAGESIZE)); 
+        memset(segments.kptr(), 0, seg.size());
+        memcpy(segments.kptr(), seg.data(), seg.data_size());
     }
 
     // mark entry point
@@ -196,11 +224,13 @@ void process_setup(pid_t pid, const char* program_name) {
 
     // allocate and map stack segment
     // Compute process virtual address for stack page
-    uintptr_t stack_addr = PROC_START_ADDR + PROC_SIZE * pid - PAGESIZE;
-    // The handout code requires that the corresponding physical address
-    // is currently free.
-    assert(physpages[stack_addr / PAGESIZE].refcount == 0);
-    ++physpages[stack_addr / PAGESIZE].refcount;
+    //sets up stack for each process to have its own space
+    uintptr_t stack_addr = MEMSIZE_VIRTUAL - PAGESIZE;
+    void* stack_physical_add = kalloc(PAGESIZE);
+    vmiter stack(ptable[pid].pagetable, stack_addr);
+    stack.map(stack_physical_add, PTE_P | PTE_W | PTE_U);
+
+    //makes sure sets up rsp to begin at top of stack as stack grows down
     ptable[pid].regs.reg_rsp = stack_addr + PAGESIZE;
 
     // mark process as runnable
@@ -285,7 +315,6 @@ void exception(regstate* regs) {
     }
 }
 
-
 int syscall_page_alloc(uintptr_t addr);
 
 
@@ -336,6 +365,13 @@ uintptr_t syscall(regstate* regs) {
     case SYSCALL_YIELD:
         current->regs.reg_rax = 0;
         schedule();             // does not return
+    
+    //add the fork and exit system call cases and return their respective functions
+    case SYSCALL_FORK:
+        return fork();
+    
+    case SYSCALL_EXIT:
+        return syscallexit();
 
     case SYSCALL_PAGE_ALLOC:
         return syscall_page_alloc(current->regs.reg_rdi);
@@ -356,9 +392,22 @@ uintptr_t syscall(regstate* regs) {
 //    in `u-lib.hh` (but in the handout code, it does not).
 
 int syscall_page_alloc(uintptr_t addr) {
-    assert(physpages[addr / PAGESIZE].refcount == 0);
-    ++physpages[addr / PAGESIZE].refcount;
-    memset((void*) addr, 0, PAGESIZE);
+    void* physical_add = kalloc(PAGESIZE);
+    //if physical address allocation of space was unsuccessful then return -1
+    if(!physical_add) {
+        return -1;
+    }
+    //allocate space for the current pagetable 
+    vmiter page(current->pagetable, addr);
+    //attempts to map new phsyical memory to virtual address addr and sets the permissions
+    int curr = page.try_map(physical_add, PTE_P | PTE_W | PTE_U);
+    //if mapping is unsuccessful free the space
+    if (curr<0){
+        kfree(physical_add);
+        return -1;
+    }
+    //if successful, clears and sets up the memory
+    memset(physical_add, 0, PAGESIZE);
     return 0;
 }
 
@@ -410,6 +459,8 @@ void run(proc* p) {
 }
 
 
+
+
 // memshow()
 //    Draw a picture of memory (physical and virtual) on the CGA console.
 //    Switches to a new process's virtual memory map every 0.25 sec.
@@ -441,4 +492,139 @@ void memshow() {
             "                          [All processes have exited]\n"
             "\n\n\n\n\n\n\n\n\n\n\n");
     }
+}
+
+void free_mem(x86_64_pagetable* pointer){
+    assert(pointer!=nullptr);
+    vmiter next(pointer, 0);
+    //iterate through all of virtual memory space 
+    for(; next.va()<MEMSIZE_VIRTUAL; next+=PAGESIZE){
+        //this conditional makes sure we are only freeing user accessible pages
+        if(next.va() != CONSOLE_ADDR && next.user()){
+            //frees physical memory of curr page
+            kfree(next.kptr());
+        }
+    }
+    //now look into each page table
+    ptiter iter(pointer);
+    //iterate through page table entries
+    for (; !iter.done(); iter.next()){
+        //if entry points to a physical address then free that physical space
+        if(iter.kptr()!=nullptr){
+            kfree(iter.kptr());
+        }
+    }
+    //free memory of curr page table
+    kfree(pointer);
+}
+
+
+pid_t fork() {
+    proc* child = nullptr;
+    //find free space for the child process 
+    for (pid_t iter = 1; iter < PID_MAX; ++iter) {
+        //checks if the spot in the process table is free
+        if (ptable[iter].state == P_FREE) {
+            //set child process to that free spot and makes process' state runnable
+            child = &ptable[iter];
+            child->state = P_RUNNABLE;
+            child->pid = iter;
+            break;
+        }
+    }
+    //this occurs if the fork fails
+    if(!child){
+        return -1;
+    }
+    child->pagetable = kalloc_pagetable();
+    if(!child->pagetable){
+        child->state = P_FREE;
+        return -1;
+    }
+    //these are iterators for virtual memory for parent and child respectively
+    vmiter parentx(current->pagetable, 0);
+    vmiter childx(child->pagetable, 0);
+    //iterate through parent pagetable addresses and copying to child
+    for (; parentx.va()<MEMSIZE_VIRTUAL; parentx += PAGESIZE, childx += PAGESIZE) {
+        uintptr_t virtual_add = parentx.va();
+        //Check if address is the console address space or kernel 
+        if(virtual_add == CONSOLE_ADDR || virtual_add<PROC_START_ADDR){
+            //maps this data to child if able to
+            int curr = childx.try_map(parentx.pa(), parentx.perm());
+            //if fails frees page and returns
+                if(curr<0){
+                    if(nullptr){
+                        kfree(nullptr);
+                    }
+                free_mem(child->pagetable);
+                child->state = P_FREE;
+                return -1;
+                }
+        }
+        //check if parent permissions user-accessible    and writable
+        else if(PTE_U & parentx.perm() && PTE_W & parentx.perm()) {
+            //page for copying writable data
+            void* newp = kalloc(PAGESIZE);
+            //if fails frees page and returns
+                if(!newp){
+                    if(nullptr){
+                        kfree(nullptr);
+                    }
+                    free_mem(child->pagetable);
+                    child->state = P_FREE;
+                    return -1;
+                }
+            //copy the parent's content to the new page
+            memcpy(newp, (void*)parentx.pa(), PAGESIZE);
+            //copy to the child's page if able to
+            int curr = childx.try_map(newp, parentx.perm());
+            //if fails frees page and returns
+                if(curr<0){
+                    if(newp){
+                        kfree(newp);
+                    }
+                    free_mem(child->pagetable);
+                    child->state = P_FREE;
+                    return -1;
+                }
+        }
+        //the following else statement is for those pages that are user-accessible but not writable
+        else {
+            uintptr_t ptr_parentpa = (uintptr_t)parentx.pa();
+            //increase reference count for number times physical page referenced
+            ++physpages[(int)(ptr_parentpa/PAGESIZE)].refcount;
+            //map information to child
+            int curr = childx.try_map(parentx.pa(), parentx.perm());
+                //if fails frees page and returns
+                if(curr<0){
+                    if(nullptr){
+                        kfree(nullptr);
+                    }
+                    free_mem(child->pagetable);
+                    child->state = P_FREE;
+                    return -1;
+                }
+        }
+    }
+    //registers copied over from current page to child
+        child->regs = current->regs;
+        //the return register is reset
+        child->regs.reg_rax = 0;
+        return child->pid;
+}
+
+//exit system call for current process
+int syscallexit(){
+    //set current state to free meaning it is not active
+    current->state = P_FREE;
+    //check if current process has an allocated page table
+    if(current->pagetable){
+        //frees the memory with that allocated page table
+        free_mem(current->pagetable);
+        //set page table pointer to nullptr for reset
+        current->pagetable = nullptr;
+    }
+    //handles execution time of different processes and switches to the process which will run
+    schedule();
+    return 0;
 }
