@@ -111,7 +111,7 @@ ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
             }
         }
 
-        //faster method
+        //faster method using memcopy so can read in blocks rather than byte by byte
         size_t bytes_avail = f->end_tag - f->pos_tag;
         size_t bytes_read = std::min(bytes_avail, sz-pos);
         memcpy(buf+pos, f->cbuf + (f->pos_tag - f->tag), bytes_read);
@@ -129,18 +129,16 @@ ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
 //    Returns 0 on success and -1 on error.
 
 int io61_writec(io61_file* f, int c) {
-    //unsigned char ch = c;
     if (f->end_tag == f->tag + f->bufsize) {
         if (io61_flush(f) == -1) {
             return -1;
-    } 
+        } 
     }
     f->cbuf[f->pos_tag - f->tag] = c;
     ++f->pos_tag; 
     ++f->end_tag;
-    
-    return 0; }
-    
+    return 0; 
+}
 
 
 // io61_write(f, buf, sz)
@@ -158,7 +156,6 @@ ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
     // Write cache invariant.
     assert(f->pos_tag == f->end_tag);
 
-    /* ANSWER */
     size_t pos = 0;
     while (pos < sz) {
         if (f->end_tag == f->tag + f->bufsize) {
@@ -167,6 +164,7 @@ ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
             } 
         }
 
+        //faster method using memcopy so can write in blocks rather than byte by byte
         size_t bytes_avail = f->bufsize - (f->end_tag - f->tag);
         size_t bytes_write = std::min(bytes_avail, sz-pos);
         memcpy(f->cbuf + (f->end_tag - f->tag), buf + pos, bytes_write);
@@ -194,19 +192,19 @@ int io61_flush(io61_file* f) {
     // Check invariants.
     assert(f->tag <= f->pos_tag && f->pos_tag <= f->end_tag);
     assert(f->end_tag - f->pos_tag <= f->bufsize);
-
+    //if f mode o_erodlnly return 0
     if (f -> mode == O_RDONLY) { 
         return 0;
     }
     // Write cache invariant.
     assert(f->pos_tag == f->end_tag); 
-//if f mode o_erodlnly return 0
+    //checks partial writes to make sure that writes cover all of the size user wants to write
     ssize_t size = f->pos_tag - f->tag;
     ssize_t alr_written = 0;
     while (alr_written < size) {
         ssize_t x = write(f->fd, f->cbuf + alr_written, size-alr_written);
         if (x == -1 && (errno!= EINTR && errno!= EAGAIN)) {
-            return -1; //return break
+            return -1; 
         }
         
         else if (x == -1) {
@@ -233,7 +231,7 @@ int io61_flush(io61_file* f) {
 
 
 int io61_seek(io61_file* f, off_t off) {
-    //flush for write only and read and write so cache is not overwritten
+    //flush for read and write files/write only to make sure data written to drive so it is not lost
     if (f->mode != O_RDONLY) {
         if (io61_flush(f) == -1){
             return -1;
@@ -246,21 +244,20 @@ int io61_seek(io61_file* f, off_t off) {
             return 0;
     }
     if (f->mode == O_WRONLY) {
-        //flush cached data to the drive so it is not lost
         if (lseek(f->fd, (off_t) off, SEEK_SET) == -1) {
             return -1;
         }
-        //think about case if seeking within the cache, will ahve to change invariants
+        //set all tags to offset. pos_tag = end_tag in write.
         f->tag = f->pos_tag = f->end_tag = off;
         return 0;
     }
     else if (f->mode == O_RDONLY) {
-        //check if seek within cache during read operations
         off_t aligned_offset = off - (off%f->bufsize); //align offset so that it is multiple of bufsize
          if (lseek(f->fd, aligned_offset, SEEK_SET) == -1) {
             return -1;
         }
         f->tag = f->pos_tag = f->end_tag = aligned_offset;
+        //fill takes care of setting up end_tag so it incorporates size of buffer
         io61_fill(f);
         if (f->pos_tag == f->end_tag) {
             return -1; //EOF
