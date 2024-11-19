@@ -16,7 +16,7 @@
 struct command {
     std::vector<std::string> args;
     pid_t pid = -1;      // process ID running this command, -1 if none
-
+    int pipefds[2] = {-1,-1}; // file descriptors for pipe
     command();
     ~command();
 
@@ -64,14 +64,119 @@ command::~command() {
 //       Draw pictures!
 //    PHASE 7: Handle redirections.
 
+int success; //global variable which is 0 upon failure, 1 on success
+
+//Handles redirections
+void redirection_helper(std::vector<std::string>& args) {
+    int file_descriptor = -1; // file descriptor for redirection initially initialized to invalid
+    for (size_t i = 0; i < args.size();){
+        //checks if current argument is redirection operator 
+        if (args[i] == "<" || args[i] == ">" || args[i] == "2>"){
+            if (i+1 >= args.size()){
+                //if no file name provided, exit child process and print error
+                fprintf(stderr, "Error: There is no filename given for redirection \n");
+                _exit(EXIT_FAILURE);
+            }
+            //get filename from argument after redirection operator (i+1)
+            const char* filename = args[i+1].c_str();
+
+            //checks type of redirection
+            if (args[i]== "<"){
+                file_descriptor = open(filename, O_RDONLY); //read only in coordination with redirection operator <
+                if (file_descriptor == -1){
+                    perror(filename);
+                    _exit(EXIT_FAILURE);
+                }
+                dup2(file_descriptor, STDIN_FILENO); //redirects input to file
+            }
+            else if (args[i] == ">") {
+                file_descriptor = open(filename, O_WRONLY| O_CREAT | O_TRUNC, 0666); //write, create, trunc (clears file) only in coordination with redirection operator >
+                if (file_descriptor == -1){
+                    perror(filename);
+                    _exit(EXIT_FAILURE);
+                }
+                dup2(file_descriptor, STDOUT_FILENO); 
+            }
+            else if (args[i] == "2>") {
+                file_descriptor = open(filename, O_WRONLY| O_CREAT | O_TRUNC, 0666); 
+                if (file_descriptor == -1){
+                    perror(filename);
+                    _exit(EXIT_FAILURE);
+                }
+                dup2(file_descriptor, STDERR_FILENO); //redirects input to file
+            }
+            //get rid of redirection operator and file name as handled above  
+            args.erase(args.begin()+i, args.begin()+i+2);
+        }
+        else {
+            i++;
+        }
+    }
+    //ensures file descriptor is closed after being opened
+    if (file_descriptor != -1){
+        close(file_descriptor);
+    }
+}
+
+//run commands
 void command::run() {
     assert(this->pid == -1);
     assert(this->args.size() > 0);
-    // Your code here!
-
-    fprintf(stderr, "command::run not done yet\n");
+    //Handles the cd command in parent shell
+    if (this -> args[0] == "cd"){
+        if (this->args.size() < 2){
+            fprintf(stderr, "cd: doesn't have argument\n"); 
+            success = 0;
+    }
+    else {
+        if (chdir(this->args[1].c_str()) == -1) {
+            success = 0;
+        }
+        else {
+            success = 1;
+        }
+    }
+    return;
+    //fprintf(stderr, "command::run not done yet\n");
 }
+pid_t p1 = fork();
+if (p1 == -1) {
+    //if fork fails
+    perror("fork");
+    _exit(EXIT_FAILURE);
+}
+else if (p1 == 0){
+    //now we are in the child process
+    //Handles pipelines
+    //checks if read end of pipe is valid and if so redirect standard input to read from it 
+    if (pipefds[0] != -1) {
+        dup2(pipefds[0], STDIN_FILENO); //pipeline input
+        close(pipefds[0]);
+    }
+    //checks if write end of pipe is valid and if so redirect standard input to write to it 
+    if (pipefds[1] != -1) {
+        dup2(pipefds[1], STDOUT_FILENO); //pipeline output
+        close(pipefds[1]);
+    }
 
+    redirection_helper(this->args);
+
+    //loop through arguments and prepare in a vector so that can use for execvp
+    std::vector<char*> trans_args;
+    for (const auto& arg: this->args){
+        trans_args.push_back(const_cast<char*>(arg.c_str())); //the argument after being turned into a string must be casted to a char* as that is the input for execvp
+    }
+    trans_args.push_back(nullptr);
+    execvp(trans_args[0], trans_args.data()); //executes command (first argument in vector), and the rest of the arguments are those for the command
+    perror("execvp");
+    //exit child process if execvp fails
+    _exit(EXIT_FAILURE);
+}
+else {
+    //stores child pid in parent process
+    this->pid = p1;
+}
+}
 
 // run_list(c)
 //    Run the command *list* contained in `section`.
@@ -97,15 +202,124 @@ void command::run() {
 //    PHASE 5: Change the loop to handle background conditional chains.
 //       This may require adding another call to `fork()`!
 
-void run_list(shell_parser sec) {
-    command* c = new command;
-    auto tok = sec.first_token();
-    while (tok) {
-        c->args.push_back(tok.str());
-        tok.next();
+
+void run_pipeline(shell_parser pipeline) {
+    int prev_pipe[2] = {-1, -1}; //used to track previous pipe data
+    pid_t last_pid = -1; //tracker for last command PID
+    
+    auto curr_command = pipeline.first_command();
+    while (curr_command){
+        command* c = new command;
+        auto tok = curr_command.first_token();
+        while (tok) {
+            c->args.push_back(tok.str());
+            tok.next();
+        }
+     int curr_pipe[2] = {-1, -1}; //track current pipe data
+     auto next_command = curr_command;
+     next_command.next_command();
+     bool next_command_exists = static_cast<bool>(next_command);
+
+    //begins pipeline work by checking if next command exists and setting up pipeline if it does
+     if (next_command_exists) {
+        //pipeline creation and if it fails return error
+        if(pipe(curr_pipe) == -1){
+            perror("pipe");
+            _exit(EXIT_FAILURE);
+        }
+     }
+
+     c->pipefds[0] = prev_pipe[0];  //read end of past pipe assigned to input of curr command 
+     c->pipefds[1] = curr_pipe[1];  //write end of current connected to output of curr command
+
+     c->run();
+     last_pid = c->pid;
+
+    //close unused parent pipe ends after used by current command
+    if(c->pipefds[1] != 1) {
+        close (c->pipefds[1]);
     }
-    c->run();
+    if(c->pipefds[0] != 1) {
+        close (c->pipefds[0]);
+    }
+
+    //update previoous pipe to current pipe for next iteration
+    prev_pipe[0] = curr_pipe[0];
+    prev_pipe[1] = curr_pipe[1];
+
     delete c;
+    curr_command.next_command();
+
+
+
+    }
+    //close last pipes used pipe ends, the remaining parent process pipe ends are closed
+    if(prev_pipe[0] != -1) {
+        close (prev_pipe[0]);
+    }
+    if(prev_pipe[1] != -1) {
+        close (prev_pipe[1]);
+    }
+    //only check status and waitpid for last command to complete
+    if (last_pid > 0) {
+        int status;
+        waitpid(last_pid, &status, 0);
+        //checks if process exits normally and successfully
+        success = (WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+
+void run_conditional(shell_parser conditional) {
+    //determines if current conditional runs
+    bool run = true;
+    auto pipeline = conditional.first_pipeline();
+    //form the BNF grammar we know that conditionals consist of pipelines connected by operators
+    //we must loop through each pipeline
+    while (pipeline){
+        if (run){
+            run_pipeline(pipeline);
+        }
+        //checks operation type to update run (determines if should run next command)
+        if (pipeline.op() == TYPE_AND){
+            //next pipeline only runs if current run is success
+            run = success;
+        }
+        else if (pipeline.op() == TYPE_OR){
+            //next pipeline only runs if current run is fail
+            run = !success;
+        }
+        else {
+            run = true;
+        }
+        pipeline.next_pipeline();
+    }
+}
+
+
+void run_background(shell_parser conditional){
+    //create new child process for background command
+    if (fork() == 0){
+        //in background run conditionals
+        run_conditional(conditional);
+        _exit(EXIT_SUCCESS);
+    }
+    //parent continues without waiting for child process to finish
+}
+
+
+void run_list(shell_parser sec) {
+    //at outermost step we loop through all conditionals
+    auto conditional = sec.first_conditional();
+    while (conditional) {
+        bool background = (conditional.op() == TYPE_BACKGROUND);
+        if (background) {
+            run_background(conditional);
+        }
+        else {
+            run_conditional(conditional);
+        }
+        conditional.next_conditional();
+    }
 }
 
 
@@ -169,7 +383,12 @@ int main(int argc, char* argv[]) {
         }
 
         // Handle zombie processes and/or interrupt requests
-        // Your code here!
+        //when child process finishes it is zombie process until parent reads its exit status
+        //checks for any exitted child process and prevents parent from blocking if child hasn't exitted
+        //if child exits, cleans process and removes zombie state, if none exit then loop ends
+        //-1 matches any child process 
+        while (waitpid(-1, nullptr, WNOHANG) > 0) {
+        }
     }
 
     return 0;
