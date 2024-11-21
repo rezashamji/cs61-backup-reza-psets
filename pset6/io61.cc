@@ -27,8 +27,11 @@ struct io61_file {
     off_t end_tag;   // offset one past last valid character in `cbuf`
 
     // Positioned mode
-    bool dirty = false;       // has cache been written?
+    std::atomic<bool> dirty = false;
+    //bool dirty = false;       // has cache been written?
     bool positioned = false;  // is cache in positioned mode?
+
+    std::recursive_mutex mutex;
 };
 
 
@@ -100,6 +103,7 @@ int io61_readc(io61_file* f) {
 //    This is called a “short read.”
 
 ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
+    std::lock_guard<std::recursive_mutex> lock(f->mutex); //locks mutex for scope of function
     assert(!f->positioned);
     size_t nread = 0;
     while (nread != sz) {
@@ -149,6 +153,7 @@ int io61_writec(io61_file* f, int c) {
 //    before the error occurred.
 
 ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
+    std::lock_guard<std::recursive_mutex> lock(f->mutex); //locks mutex for scope of function
     assert(!f->positioned);
     size_t nwritten = 0;
     while (nwritten != sz) {
@@ -329,7 +334,8 @@ ssize_t io61_pwrite(io61_file* f, const unsigned char* buf, size_t sz,
     size_t nleft = f->end_tag - off;
     size_t ncopy = std::min(sz, nleft);
     memcpy(&f->cbuf[off - f->tag], buf, ncopy);
-    f->dirty = true;
+    f->dirty.store(true, std::memory_order_relaxed);
+    //f->dirty = true;
     return ncopy;
 }
 
@@ -376,8 +382,18 @@ int io61_try_lock(io61_file* f, off_t off, off_t len, int locktype) {
     if (len == 0) {
         return 0;
     }
-    return 0;
+    return f->mutex.try_lock() ? 0 : -1;
 }
+
+// int io61_try_lock(io61_file* f, off_t off, off_t len, int locktype) {
+//     (void) f;
+//     assert(off >= 0 && len >= 0);
+//     assert(locktype == LOCK_EX || locktype == LOCK_SH);
+//     if (len == 0) {
+//         return 0;
+//     }
+//     return 0;
+// }
 
 
 // io61_lock(f, off, len, locktype)
@@ -397,11 +413,26 @@ int io61_lock(io61_file* f, off_t off, off_t len, int locktype) {
     if (len == 0) {
         return 0;
     }
-    // The handout code polls using `io61_try_lock`.
-    while (io61_try_lock(f, off, len, locktype) != 0) {
-    }
+    // // The handout code polls using `io61_try_lock`.
+    // while (io61_try_lock(f, off, len, locktype) != 0) {
+    // }
+    // return 0;
+    f->mutex.lock();
     return 0;
 }
+
+
+// int io61_lock(io61_file* f, off_t off, off_t len, int locktype) {
+//     assert(off >= 0 && len >= 0);
+//     assert(locktype == LOCK_EX || locktype == LOCK_SH);
+//     if (len == 0) {
+//         return 0;
+//     }
+//     // The handout code polls using `io61_try_lock`.
+//     while (io61_try_lock(f, off, len, locktype) != 0) {
+//     }
+//     return 0;
+// }
 
 
 // io61_unlock(f, off, len)
@@ -414,8 +445,18 @@ int io61_unlock(io61_file* f, off_t off, off_t len) {
     if (len == 0) {
         return 0;
     }
+    f->mutex.unlock();
     return 0;
 }
+
+// int io61_unlock(io61_file* f, off_t off, off_t len) {
+//     (void) f;
+//     assert(off >= 0 && len >= 0);
+//     if (len == 0) {
+//         return 0;
+//     }
+//     return 0;
+// }
 
 
 
