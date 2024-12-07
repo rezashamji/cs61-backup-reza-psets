@@ -6,7 +6,6 @@
 #include <condition_variable>
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <thread>
 
 // io61.cc
 //    YOUR CODE HERE!
@@ -14,51 +13,6 @@
 
 // io61_file
 //    Data structure for io61 file wrappers.
-
-
-
-struct my_recursive_mutex {
-    std::mutex m;            // mutex protecting my_recursive_mutex’s state
-    unsigned locked = 0;     // 0 means unlocked, >0 means locked by `owner`
-    std::thread::id owner;   // if `locked>0`, ID of owning thread
-    std::condition_variable_any cv;  // used to wake up waiting threads
-
-    bool try_lock() {
-    // acquire guard to protect internal state
-    std::unique_lock guard(this->m);
-    // fail if locked by another thread
-    if (this->locked != 0 && this->owner != std::this_thread::get_id()) {
-        return false;
-    }
-    // lock succeeds, increment `locked` and set `owner`
-    ++this->locked;
-    this->owner = std::this_thread::get_id();
-    return true;
-}
-
-    void lock() {
-    // protect internal state
-    std::unique_lock guard(this->m);
-    // wait on cv until not locked by any other thread
-    while (this->locked != 0 && this->owner != std::this_thread::get_id()) {
-        this->cv.wait(guard);
-    }
-    // lock succeeds, increment `locked` and set `owner`
-    ++this->locked;
-    this->owner = std::this_thread::get_id();
-}
-
-    void unlock() {
-    std::unique_lock guard(this->m);
-    assert(this->locked > 0 && this->owner == std::this_thread::get_id());
-    --this->locked;
-    if (this->locked == 0) {
-        // wake up waiting threads once unlocked
-        this->cv.notify_all();
-    }
-}
-
-};
 
 struct io61_file {
     int fd = -1;     // file descriptor
@@ -73,14 +27,11 @@ struct io61_file {
     off_t end_tag;   // offset one past last valid character in `cbuf`
 
     // Positioned mode
-    std::atomic<bool> dirty = false;
-    //bool dirty = false;       // has cache been written?
+    bool dirty = false;       // has cache been written?
     bool positioned = false;  // is cache in positioned mode?
+    std::recursive_mutex lock;
 
-    my_recursive_mutex mutex;
 };
-
-
 
 
 // io61_fdopen(fd, mode)
@@ -151,8 +102,8 @@ int io61_readc(io61_file* f) {
 //    This is called a “short read.”
 
 ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
-    f->mutex.lock();
     assert(!f->positioned);
+   // std::lock_guard<std::recursive_mutex> lock(f->mutex); //lock mutex for function scope
     size_t nread = 0;
     while (nread != sz) {
         if (f->pos_tag == f->end_tag) {
@@ -169,7 +120,6 @@ ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
         nread += ncopy;
         f->pos_tag += ncopy;
     }
-    f->mutex.unlock();
     return nread;
 }
 
@@ -202,8 +152,8 @@ int io61_writec(io61_file* f, int c) {
 //    before the error occurred.
 
 ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
-    f->mutex.lock();
     assert(!f->positioned);
+    //std::lock_guard<std::recursive_mutex> lock(f->mutex); //lock mutex for function scope
     size_t nwritten = 0;
     while (nwritten != sz) {
         if (f->end_tag == f->tag + f->cbufsz) {
@@ -222,7 +172,6 @@ ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
         f->dirty = true;
         nwritten += ncopy;
     }
-    f->mutex.unlock();
     return nwritten;
 }
 
@@ -376,6 +325,7 @@ ssize_t io61_pread(io61_file* f, unsigned char* buf, size_t sz,
 
 ssize_t io61_pwrite(io61_file* f, const unsigned char* buf, size_t sz,
                     off_t off) {
+    std::lock_guard<std::recursive_mutex> guard(f->lock);
     if (!f->positioned || off < f->tag || off >= f->end_tag) {
         if (io61_pfill(f, off) == -1) {
             return -1;
@@ -384,8 +334,7 @@ ssize_t io61_pwrite(io61_file* f, const unsigned char* buf, size_t sz,
     size_t nleft = f->end_tag - off;
     size_t ncopy = std::min(sz, nleft);
     memcpy(&f->cbuf[off - f->tag], buf, ncopy);
-    f->dirty.store(true, std::memory_order_relaxed);
-    //f->dirty = true;
+    f->dirty = true;
     return ncopy;
 }
 
@@ -426,24 +375,19 @@ static int io61_pfill(io61_file* f, off_t off) {
 //    block: if the lock cannot be acquired, it returns -1 right away.
 
 int io61_try_lock(io61_file* f, off_t off, off_t len, int locktype) {
-    (void) f;
+    assert(f != nullptr);
     assert(off >= 0 && len >= 0);
     assert(locktype == LOCK_EX || locktype == LOCK_SH);
     if (len == 0) {
         return 0;
     }
-    return f->mutex.try_lock() ? 0 : -1;
+    if (f->lock.try_lock()){
+        return 0;
+    }
+    else {
+        return -1;
+    }
 }
-
-// int io61_try_lock(io61_file* f, off_t off, off_t len, int locktype) {
-//     (void) f;
-//     assert(off >= 0 && len >= 0);
-//     assert(locktype == LOCK_EX || locktype == LOCK_SH);
-//     if (len == 0) {
-//         return 0;
-//     }
-//     return 0;
-// }
 
 
 // io61_lock(f, off, len, locktype)
@@ -458,31 +402,18 @@ int io61_try_lock(io61_file* f, off_t off, off_t len, int locktype) {
 //    error conditions, such as EDEADLK (a deadlock was detected).
 
 int io61_lock(io61_file* f, off_t off, off_t len, int locktype) {
+    assert(f != nullptr);
     assert(off >= 0 && len >= 0);
     assert(locktype == LOCK_EX || locktype == LOCK_SH);
     if (len == 0) {
         return 0;
     }
-    // // The handout code polls using `io61_try_lock`.
+    // The handout code polls using `io61_try_lock`.
     // while (io61_try_lock(f, off, len, locktype) != 0) {
     // }
-    // return 0;
-    f->mutex.lock();
+    f->lock.lock();
     return 0;
 }
-
-
-// int io61_lock(io61_file* f, off_t off, off_t len, int locktype) {
-//     assert(off >= 0 && len >= 0);
-//     assert(locktype == LOCK_EX || locktype == LOCK_SH);
-//     if (len == 0) {
-//         return 0;
-//     }
-//     // The handout code polls using `io61_try_lock`.
-//     while (io61_try_lock(f, off, len, locktype) != 0) {
-//     }
-//     return 0;
-// }
 
 
 // io61_unlock(f, off, len)
@@ -490,23 +421,14 @@ int io61_lock(io61_file* f, off_t off, off_t len, int locktype) {
 //    Returns 0 on success and -1 on error.
 
 int io61_unlock(io61_file* f, off_t off, off_t len) {
-    (void) f;
+    assert(f != nullptr);
     assert(off >= 0 && len >= 0);
     if (len == 0) {
         return 0;
     }
-    f->mutex.unlock();
+    f->lock.unlock();
     return 0;
 }
-
-// int io61_unlock(io61_file* f, off_t off, off_t len) {
-//     (void) f;
-//     assert(off >= 0 && len >= 0);
-//     if (len == 0) {
-//         return 0;
-//     }
-//     return 0;
-// }
 
 
 
