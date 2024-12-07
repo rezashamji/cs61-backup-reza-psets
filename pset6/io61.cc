@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <thread>
 
 // io61.cc
 //    YOUR CODE HERE!
@@ -13,6 +14,51 @@
 
 // io61_file
 //    Data structure for io61 file wrappers.
+
+
+
+struct my_recursive_mutex {
+    std::mutex m;            // mutex protecting my_recursive_mutex’s state
+    unsigned locked = 0;     // 0 means unlocked, >0 means locked by `owner`
+    std::thread::id owner;   // if `locked>0`, ID of owning thread
+    std::condition_variable_any cv;  // used to wake up waiting threads
+
+    bool try_lock() {
+    // acquire guard to protect internal state
+    std::unique_lock guard(this->m);
+    // fail if locked by another thread
+    if (this->locked != 0 && this->owner != std::this_thread::get_id()) {
+        return false;
+    }
+    // lock succeeds, increment `locked` and set `owner`
+    ++this->locked;
+    this->owner = std::this_thread::get_id();
+    return true;
+}
+
+    void lock() {
+    // protect internal state
+    std::unique_lock guard(this->m);
+    // wait on cv until not locked by any other thread
+    while (this->locked != 0 && this->owner != std::this_thread::get_id()) {
+        this->cv.wait(guard);
+    }
+    // lock succeeds, increment `locked` and set `owner`
+    ++this->locked;
+    this->owner = std::this_thread::get_id();
+}
+
+    void unlock() {
+    std::unique_lock guard(this->m);
+    assert(this->locked > 0 && this->owner == std::this_thread::get_id());
+    --this->locked;
+    if (this->locked == 0) {
+        // wake up waiting threads once unlocked
+        this->cv.notify_all();
+    }
+}
+
+};
 
 struct io61_file {
     int fd = -1;     // file descriptor
@@ -31,8 +77,10 @@ struct io61_file {
     //bool dirty = false;       // has cache been written?
     bool positioned = false;  // is cache in positioned mode?
 
-    std::recursive_mutex mutex;
+    my_recursive_mutex mutex;
 };
+
+
 
 
 // io61_fdopen(fd, mode)
@@ -103,7 +151,7 @@ int io61_readc(io61_file* f) {
 //    This is called a “short read.”
 
 ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
-    std::lock_guard<std::recursive_mutex> lock(f->mutex); //locks mutex for scope of function
+    f->mutex.lock();
     assert(!f->positioned);
     size_t nread = 0;
     while (nread != sz) {
@@ -121,6 +169,7 @@ ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
         nread += ncopy;
         f->pos_tag += ncopy;
     }
+    f->mutex.unlock();
     return nread;
 }
 
@@ -153,7 +202,7 @@ int io61_writec(io61_file* f, int c) {
 //    before the error occurred.
 
 ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
-    std::lock_guard<std::recursive_mutex> lock(f->mutex); //locks mutex for scope of function
+    f->mutex.lock();
     assert(!f->positioned);
     size_t nwritten = 0;
     while (nwritten != sz) {
@@ -173,6 +222,7 @@ ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
         f->dirty = true;
         nwritten += ncopy;
     }
+    f->mutex.unlock();
     return nwritten;
 }
 
