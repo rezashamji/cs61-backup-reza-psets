@@ -6,9 +6,8 @@
 #include <condition_variable>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <thread>
 
-// io61.cc
-//    YOUR CODE HERE!
 
 
 // io61_file
@@ -18,7 +17,7 @@ struct io61_file {
     int fd = -1;     // file descriptor
     int mode;        // O_RDONLY, O_WRONLY, or O_RDWR
     bool seekable;   // is this file seekable?
-
+    off_t filesize = -1; //filesize
     // Single-slot cache
     static constexpr off_t cbufsz = 8192;
     unsigned char cbuf[cbufsz];
@@ -27,12 +26,40 @@ struct io61_file {
     off_t end_tag;   // offset one past last valid character in `cbuf`
 
     // Positioned mode
-    bool dirty = false;       // has cache been written?
+    //atomic as can be modified and read by multiple threads without additional sychronization tactics
+    std::atomic<bool> dirty = false;       // has cache been written?
     bool positioned = false;  // is cache in positioned mode?
-    std::recursive_mutex lock;
-
+    std::mutex m_fo; //file operations mutex
+    std::mutex m_fr; //mutex for file regions
+    std::condition_variable_any cv;
+    
+    //fixed-size array of region locks
+    static constexpr int num_regions = 128; // number of regions for locks
+    struct RegionLock {
+        unsigned locked = 0;
+        std::thread::id owner;
+    };
+    RegionLock region_locks[num_regions]; //maybe change
 };
 
+//helper function for locking based off regions
+static int file_region(off_t off, io61_file* f){
+    return off/((f->filesize + f->num_regions-1)/f->num_regions);
+    //divides the offset by the region size  
+}
+
+bool may_overlap_with_other_lock(io61_file* f, off_t off, off_t len) {
+    int rstart = file_region(off, f), rend = file_region(off + len - 1, f);
+    for (int ri = rstart; ri <= rend; ++ri) {
+        if (ri >= io61_file::num_regions){
+            break; //out of bounds region
+        }
+        if (f->region_locks[ri].locked > 0 && f->region_locks[ri].owner != std::this_thread::get_id()) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // io61_fdopen(fd, mode)
 //    Returns a new io61_file for file descriptor `fd`. `mode` is either
@@ -49,6 +76,7 @@ io61_file* io61_fdopen(int fd, int mode) {
     if (off != -1) {
         f->seekable = true;
         f->tag = f->pos_tag = f->end_tag = off;
+        f->filesize = io61_filesize(f);
     } else {
         f->seekable = false;
         f->tag = f->pos_tag = f->end_tag = 0;
@@ -78,6 +106,7 @@ int io61_close(io61_file* f) {
 static int io61_fill(io61_file* f);
 
 int io61_readc(io61_file* f) {
+    std::unique_lock guard(f->m_fo);
     assert(!f->positioned);
     if (f->pos_tag == f->end_tag) {
         io61_fill(f);
@@ -102,8 +131,8 @@ int io61_readc(io61_file* f) {
 //    This is called a “short read.”
 
 ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
+    std::unique_lock<std::mutex> guard(f->m_fo);
     assert(!f->positioned);
-   // std::lock_guard<std::recursive_mutex> lock(f->mutex); //lock mutex for function scope
     size_t nread = 0;
     while (nread != sz) {
         if (f->pos_tag == f->end_tag) {
@@ -129,6 +158,7 @@ ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
 //    Returns 0 on success and -1 on error.
 
 int io61_writec(io61_file* f, int c) {
+    std::unique_lock guard(f->m_fo);
     assert(!f->positioned);
     if (f->pos_tag == f->tag + f->cbufsz) {
         int r = io61_flush(f);
@@ -152,8 +182,9 @@ int io61_writec(io61_file* f, int c) {
 //    before the error occurred.
 
 ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
+    std::unique_lock<std::mutex> guard(f->m_fo);
     assert(!f->positioned);
-    //std::lock_guard<std::recursive_mutex> lock(f->mutex); //lock mutex for function scope
+    
     size_t nwritten = 0;
     while (nwritten != sz) {
         if (f->end_tag == f->tag + f->cbufsz) {
@@ -204,6 +235,7 @@ int io61_flush(io61_file* f) {
 //    Returns 0 on success and -1 on failure.
 
 int io61_seek(io61_file* f, off_t off) {
+    std::unique_lock<std::mutex> guard(f->m_fo);
     int r = io61_flush(f);
     if (r == -1) {
         return -1;
@@ -304,6 +336,7 @@ static int io61_pfill(io61_file* f, off_t off);
 
 ssize_t io61_pread(io61_file* f, unsigned char* buf, size_t sz,
                    off_t off) {
+    std::unique_lock<std::mutex> guard(f->m_fo);
     if (!f->positioned || off < f->tag || off >= f->end_tag) {
         if (io61_pfill(f, off) == -1) {
             return -1;
@@ -325,7 +358,7 @@ ssize_t io61_pread(io61_file* f, unsigned char* buf, size_t sz,
 
 ssize_t io61_pwrite(io61_file* f, const unsigned char* buf, size_t sz,
                     off_t off) {
-    std::lock_guard<std::recursive_mutex> guard(f->lock);
+    std::unique_lock<std::mutex> guard(f->m_fo);
     if (!f->positioned || off < f->tag || off >= f->end_tag) {
         if (io61_pfill(f, off) == -1) {
             return -1;
@@ -375,18 +408,27 @@ static int io61_pfill(io61_file* f, off_t off) {
 //    block: if the lock cannot be acquired, it returns -1 right away.
 
 int io61_try_lock(io61_file* f, off_t off, off_t len, int locktype) {
-    assert(f != nullptr);
+    (void) f;
     assert(off >= 0 && len >= 0);
     assert(locktype == LOCK_EX || locktype == LOCK_SH);
     if (len == 0) {
         return 0;
     }
-    if (f->lock.try_lock()){
-        return 0;
-    }
-    else {
+    std::unique_lock<std::mutex> guard(f->m_fr);
+    if (may_overlap_with_other_lock(f, off, len)){
         return -1;
     }
+    int start_region = file_region(off, f);
+    int end_region = file_region(off+len -1, f);
+    for (int region = start_region; region<= end_region; ++region){
+        if (region >= io61_file::num_regions){
+            break; //out of bounds region
+        }
+        auto& lock = f->region_locks[region];
+        ++lock.locked;
+        lock.owner = std::this_thread::get_id();
+    }
+    return 0;
 }
 
 
@@ -402,16 +444,25 @@ int io61_try_lock(io61_file* f, off_t off, off_t len, int locktype) {
 //    error conditions, such as EDEADLK (a deadlock was detected).
 
 int io61_lock(io61_file* f, off_t off, off_t len, int locktype) {
-    assert(f != nullptr);
     assert(off >= 0 && len >= 0);
     assert(locktype == LOCK_EX || locktype == LOCK_SH);
     if (len == 0) {
         return 0;
     }
-    // The handout code polls using `io61_try_lock`.
-    // while (io61_try_lock(f, off, len, locktype) != 0) {
-    // }
-    f->lock.lock();
+    std::unique_lock<std::mutex> guard(f->m_fr);
+    while(may_overlap_with_other_lock(f, off, len)){
+        f->cv.wait(guard);
+    }
+    int start_region = file_region(off, f);
+    int end_region = file_region(off+len -1, f);
+    for (int region = start_region; region<= end_region; ++region){
+        if (region >= io61_file::num_regions){
+            break; //out of bounds region
+        }
+        auto& lock = f->region_locks[region];
+        ++lock.locked;
+        lock.owner = std::this_thread::get_id();
+    }
     return 0;
 }
 
@@ -421,12 +472,22 @@ int io61_lock(io61_file* f, off_t off, off_t len, int locktype) {
 //    Returns 0 on success and -1 on error.
 
 int io61_unlock(io61_file* f, off_t off, off_t len) {
-    assert(f != nullptr);
+    (void) f;
     assert(off >= 0 && len >= 0);
     if (len == 0) {
         return 0;
     }
-    f->lock.unlock();
+    std::unique_lock<std::mutex> guard(f->m_fr);
+    int start_region = file_region(off, f);
+    int end_region = file_region(off+len -1, f);
+    for (int region = start_region; region<= end_region; ++region){
+        if (region >= io61_file::num_regions){
+            break; //out of bounds region
+        }
+        auto& lock = f->region_locks[region];
+        --lock.locked;
+    }
+    f->cv.notify_all();
     return 0;
 }
 
