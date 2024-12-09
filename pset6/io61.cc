@@ -17,7 +17,7 @@ struct io61_file {
     int fd = -1;     // file descriptor
     int mode;        // O_RDONLY, O_WRONLY, or O_RDWR
     bool seekable;   // is this file seekable?
-    off_t filesize = -1; //filesize
+    off_t filesize = -1; 
     // Single-slot cache
     static constexpr off_t cbufsz = 8192;
     unsigned char cbuf[cbufsz];
@@ -26,28 +26,31 @@ struct io61_file {
     off_t end_tag;   // offset one past last valid character in `cbuf`
 
     // Positioned mode
-    //atomic as can be modified and read by multiple threads without additional sychronization tactics
-    std::atomic<bool> dirty = false;       // has cache been written?
+    //atomic bool be modified and read by multiple threads without additional sychronization tactics
+    std::atomic<bool> dirty = false;  // has cache been written? - is the cache dirty (written but not flushed)
     bool positioned = false;  // is cache in positioned mode?
     std::mutex m_fo; //file operations mutex
     std::mutex m_fr; //mutex for file regions
-    std::condition_variable_any cv;
+    std::condition_variable_any cv; //cv for wait/notify locks
     
     //fixed-size array of region locks
     static constexpr int num_regions = 128; // number of regions for locks
+    //struct for a region 
     struct RegionLock {
-        unsigned locked = 0;
-        std::thread::id owner;
+        unsigned locked = 0; 
+        std::thread::id owner; 
     };
-    RegionLock region_locks[num_regions]; //maybe change
+    RegionLock region_locks[num_regions];  //array of locks for region
 };
 
-//helper function for locking based off regions
+//helper function to find region index for a given offset, divides file into fixed regions for fine-grained locking
 static int file_region(off_t off, io61_file* f){
     return off/((f->filesize + f->num_regions-1)/f->num_regions);
     //divides the offset by the region size  
 }
 
+//check if region overlaps with locks held by other threads
+//returns true if any lock in the range is owned by a different thread
 bool may_overlap_with_other_lock(io61_file* f, off_t off, off_t len) {
     int rstart = file_region(off, f), rend = file_region(off + len - 1, f);
     for (int ri = rstart; ri <= rend; ++ri) {
@@ -106,15 +109,16 @@ int io61_close(io61_file* f) {
 static int io61_fill(io61_file* f);
 
 int io61_readc(io61_file* f) {
-    std::unique_lock guard(f->m_fo);
+    std::unique_lock guard(f->m_fo); //lock to ensure thread-safe access to file
     assert(!f->positioned);
     if (f->pos_tag == f->end_tag) {
+        //refill cache if empty
         io61_fill(f);
         if (f->pos_tag == f->end_tag) {
-            return -1;
+            return -1; //EOF
         }
     }
-    unsigned char ch = f->cbuf[f->pos_tag - f->tag];
+    unsigned char ch = f->cbuf[f->pos_tag - f->tag]; //gets byte from cache
     ++f->pos_tag;
     return ch;
 }
@@ -131,18 +135,19 @@ int io61_readc(io61_file* f) {
 //    This is called a “short read.”
 
 ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
-    std::unique_lock<std::mutex> guard(f->m_fo);
+    std::unique_lock<std::mutex> guard(f->m_fo); //ensure thread-safe read
     assert(!f->positioned);
-    size_t nread = 0;
+    size_t nread = 0; //number of bytes successfully read
     while (nread != sz) {
         if (f->pos_tag == f->end_tag) {
-            int r = io61_fill(f);
+            int r = io61_fill(f); //fill cache if empty
             if (r == -1 && nread == 0) {
-                return -1;
+                return -1; //error if no data read
             } else if (f->pos_tag == f->end_tag) {
                 break;
             }
         }
+        //determines amount of data to copy from cache
         size_t nleft = f->end_tag - f->pos_tag;
         size_t ncopy = std::min(sz - nread, nleft);
         memcpy(&buf[nread], &f->cbuf[f->pos_tag - f->tag], ncopy);
@@ -158,15 +163,15 @@ ssize_t io61_read(io61_file* f, unsigned char* buf, size_t sz) {
 //    Returns 0 on success and -1 on error.
 
 int io61_writec(io61_file* f, int c) {
-    std::unique_lock guard(f->m_fo);
+    std::unique_lock guard(f->m_fo); 
     assert(!f->positioned);
     if (f->pos_tag == f->tag + f->cbufsz) {
-        int r = io61_flush(f);
+        int r = io61_flush(f); //flush cache to disk if cache full
         if (r == -1) {
             return -1;
         }
     }
-    f->cbuf[f->pos_tag - f->tag] = c;
+    f->cbuf[f->pos_tag - f->tag] = c; //write byte to cache
     ++f->pos_tag;
     ++f->end_tag;
     f->dirty = true;
@@ -182,7 +187,7 @@ int io61_writec(io61_file* f, int c) {
 //    before the error occurred.
 
 ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
-    std::unique_lock<std::mutex> guard(f->m_fo);
+    std::unique_lock<std::mutex> guard(f->m_fo); 
     assert(!f->positioned);
     
     size_t nwritten = 0;
@@ -191,7 +196,7 @@ ssize_t io61_write(io61_file* f, const unsigned char* buf, size_t sz) {
             int r = io61_flush(f);
             if (r == -1 && nwritten == 0) {
                 return -1;
-            } else if (r == -1) {
+            } else if (r == -1) { //partial write due to error
                 break;
             }
         }
@@ -221,10 +226,13 @@ static int io61_flush_clean(io61_file* f);
 
 int io61_flush(io61_file* f) {
     if (f->dirty && f->positioned) {
+        //flush dirty data for positioned files using pwrite
         return io61_flush_dirty_positioned(f);
     } else if (f->dirty) {
+        //flush dirty data for non-positioned files using write
         return io61_flush_dirty(f);
     } else {
+        //clean or read-only, sychronize file positions if needed
         return io61_flush_clean(f);
     }
 }
@@ -236,7 +244,7 @@ int io61_flush(io61_file* f) {
 
 int io61_seek(io61_file* f, off_t off) {
     std::unique_lock<std::mutex> guard(f->m_fo);
-    int r = io61_flush(f);
+    int r = io61_flush(f); //flush cache before seeking
     if (r == -1) {
         return -1;
     }
@@ -278,6 +286,7 @@ static int io61_fill(io61_file* f) {
 static int io61_flush_dirty(io61_file* f) {
     // Called when `f`’s cache is dirty and not positioned.
     // Uses `write`; assumes that the initial file position equals `f->tag`.
+    //writes cached data to file and clears dirty flag
     off_t flush_tag = f->tag;
     while (flush_tag != f->end_tag) {
         ssize_t nw = write(f->fd, &f->cbuf[flush_tag - f->tag],
@@ -288,6 +297,7 @@ static int io61_flush_dirty(io61_file* f) {
             return -1;
         }
     }
+    //cache is clean
     f->dirty = false;
     f->tag = f->pos_tag = f->end_tag;
     return 0;
@@ -295,7 +305,8 @@ static int io61_flush_dirty(io61_file* f) {
 
 static int io61_flush_dirty_positioned(io61_file* f) {
     // Called when `f`’s cache is dirty and positioned.
-    // Uses `pwrite`; does not change file position.
+    // Uses `pwrite`; (writes cached data) does not change file position.
+    //clears dirty flag after successful writes
     off_t flush_tag = f->tag;
     while (flush_tag != f->end_tag) {
         ssize_t nw = pwrite(f->fd, &f->cbuf[flush_tag - f->tag],
@@ -306,9 +317,13 @@ static int io61_flush_dirty_positioned(io61_file* f) {
             return -1;
         }
     }
+    //no position change
     f->dirty = false;
     return 0;
 }
+
+//sychronizes file position for clean, non-positioned files
+//seeks file to match logical position (f->pos_tag)
 
 static int io61_flush_clean(io61_file* f) {
     // Called when `f`’s cache is clean.
@@ -326,26 +341,31 @@ static int io61_flush_clean(io61_file* f) {
 // POSITIONED I/O FUNCTIONS
 
 // io61_pread(f, buf, sz, off)
-//    Read up to `sz` bytes from `f` into `buf`, starting at offset `off`.
+//    Read up to `sz` bytes from `f` into `buf`, starting at offset `off`. (bypasses current file position pointer)
 //    Returns the number of characters read or -1 on error.
 //
 //    This function can only be called when `f` was opened in read/write
 //    more (O_RDWR).
 
+//operates independently of current file position
+//uses cache data if available, otherwise refills cache for required region
+
 static int io61_pfill(io61_file* f, off_t off);
 
 ssize_t io61_pread(io61_file* f, unsigned char* buf, size_t sz,
                    off_t off) {
-    std::unique_lock<std::mutex> guard(f->m_fo);
+    std::unique_lock<std::mutex> guard(f->m_fo); 
+    //check if desired range within current cache
     if (!f->positioned || off < f->tag || off >= f->end_tag) {
+        //if not refill cache 
         if (io61_pfill(f, off) == -1) {
             return -1;
         }
     }
-    size_t nleft = f->end_tag - off;
-    size_t ncopy = std::min(sz, nleft);
+    size_t nleft = f->end_tag - off; //bytes remaining in cache
+    size_t ncopy = std::min(sz, nleft); 
     memcpy(buf, &f->cbuf[off - f->tag], ncopy);
-    return ncopy;
+    return ncopy; 
 }
 
 
@@ -356,8 +376,13 @@ ssize_t io61_pread(io61_file* f, unsigned char* buf, size_t sz,
 //    This function can only be called when `f` was opened in read/write
 //    more (O_RDWR).
 
+//operates independently of current file position
+//uses cache data to minimize system calls
+
 ssize_t io61_pwrite(io61_file* f, const unsigned char* buf, size_t sz,
                     off_t off) {
+    //lock so multiple threads cannot write (leading to no race conditions, cache corruption, or lost data)
+    //ensures writes are atomic and sequential
     std::unique_lock<std::mutex> guard(f->m_fo);
     if (!f->positioned || off < f->tag || off >= f->end_tag) {
         if (io61_pfill(f, off) == -1) {
@@ -367,7 +392,7 @@ ssize_t io61_pwrite(io61_file* f, const unsigned char* buf, size_t sz,
     size_t nleft = f->end_tag - off;
     size_t ncopy = std::min(sz, nleft);
     memcpy(&f->cbuf[off - f->tag], buf, ncopy);
-    f->dirty = true;
+    f->dirty = true; //now dirty, for flushing later
     return ncopy;
 }
 
@@ -376,18 +401,25 @@ ssize_t io61_pwrite(io61_file* f, const unsigned char* buf, size_t sz,
 //    Fill the single-slot cache with data including offset `off`.
 //    The handout code rounds `off` down to a multiple of 8192.
 
+//aligns cache to start at nearest block boundary
+//if cache dirty, flushes before refilling
+
 static int io61_pfill(io61_file* f, off_t off) {
-    assert(f->mode == O_RDWR);
-    if (f->dirty && io61_flush(f) == -1) {
+    //only called within pread or pwrite that already locked file operations 
+    
+    assert(f->mode == O_RDWR); //positioned i/o needs read/write mode
+    if (f->dirty && io61_flush(f) == -1) { 
         return -1;
     }
+
+    //aligns cache to block boundary to nearest 8192 boundary
 
     off = off - (off % 8192);
     ssize_t nr = pread(f->fd, f->cbuf, f->cbufsz, off);
     if (nr == -1) {
         return -1;
     }
-    f->tag = off;
+    f->tag = off; //start of cache range
     f->end_tag = off + nr;
     f->positioned = true;
     return 0;
@@ -414,19 +446,25 @@ int io61_try_lock(io61_file* f, off_t off, off_t len, int locktype) {
     if (len == 0) {
         return 0;
     }
+    //lock mutex for managing file region locks, ensures thread-safe access to region_locks array
+
     std::unique_lock<std::mutex> guard(f->m_fr);
+
+    //check if range overlaps with locks held by other threads
     if (may_overlap_with_other_lock(f, off, len)){
-        return -1;
+        return -1; //fail if overlap
     }
     int start_region = file_region(off, f);
     int end_region = file_region(off+len -1, f);
+
+    //acquire lock for each region in the range
     for (int region = start_region; region<= end_region; ++region){
         if (region >= io61_file::num_regions){
-            break; //out of bounds region
+            break; //out of bounds region so don't access
         }
         auto& lock = f->region_locks[region];
         ++lock.locked;
-        lock.owner = std::this_thread::get_id();
+        lock.owner = std::this_thread::get_id(); 
     }
     return 0;
 }
@@ -449,15 +487,21 @@ int io61_lock(io61_file* f, off_t off, off_t len, int locktype) {
     if (len == 0) {
         return 0;
     }
+    //ensures only one thread modifies or checks locks at one time
     std::unique_lock<std::mutex> guard(f->m_fr);
+
+    //wait until range is free of overlapping locks
+    //cv.wait call releases mutex while waiting and reacquires it before returning
+    //this allows other threads to unlock regions
+
     while(may_overlap_with_other_lock(f, off, len)){
-        f->cv.wait(guard);
+        f->cv.wait(guard); //wait for notification from io61_unlock
     }
     int start_region = file_region(off, f);
     int end_region = file_region(off+len -1, f);
     for (int region = start_region; region<= end_region; ++region){
         if (region >= io61_file::num_regions){
-            break; //out of bounds region
+            break; 
         }
         auto& lock = f->region_locks[region];
         ++lock.locked;
@@ -471,23 +515,28 @@ int io61_lock(io61_file* f, off_t off, off_t len, int locktype) {
 //    Release the lock on offsets `[off, off + len)` in file `f`.
 //    Returns 0 on success and -1 on error.
 
+//decrements lock count for each affected region
+//if region lock count reaches 0, then unlocked and other threads waiting on cv are notified
+
 int io61_unlock(io61_file* f, off_t off, off_t len) {
     (void) f;
     assert(off >= 0 && len >= 0);
     if (len == 0) {
-        return 0;
+        return 0; 
     }
     std::unique_lock<std::mutex> guard(f->m_fr);
     int start_region = file_region(off, f);
     int end_region = file_region(off+len -1, f);
+
+    //release lock for each region in the range
     for (int region = start_region; region<= end_region; ++region){
         if (region >= io61_file::num_regions){
-            break; //out of bounds region
+            break;
         }
         auto& lock = f->region_locks[region];
         --lock.locked;
     }
-    f->cv.notify_all();
+    f->cv.notify_all(); //notify if region unlocked
     return 0;
 }
 
