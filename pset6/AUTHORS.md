@@ -7,7 +7,7 @@ Reza Shamji
 
 Collaborators
 -------------
-Ricardo Linares supported me in understanding the importance of making separate mutexes for file operations and regions, as well as the use of a dirty atomic variable rather than a non-atomic boolean.
+Ricardo Linares supported me in understanding the importance of making separate mutexes for file operations and regions, to include a filesize variable in the struct, as well as the use of a dirty atomic variable rather than a non-atomic boolean.
 In addition, I initially had a hard coded region size and helper function to calculate the file region index based off this, however, he helped me understand the importance of making this size dynamic based off of the file size and number of regions.
 
 
