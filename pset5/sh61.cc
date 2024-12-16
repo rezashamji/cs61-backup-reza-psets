@@ -353,13 +353,13 @@ int main(int argc, char* argv[]) {
     bool needprompt = true;
 
     while (!feof(command_file)) {
-        // Print the prompt at the beginning of the line
+        // Print the prompt at the beginning of the line 
         if (needprompt && !quiet) {
             printf("sh61[%d]$ ", getpid());
             fflush(stdout);
-            needprompt = false;
+            needprompt = false; 
         }
-
+ 
         // Read a string, checking for error or EOF
         if (fgets(&buf[bufpos], BUFSIZ - bufpos, command_file) == nullptr) {
             if (ferror(command_file) && errno == EINTR) {
