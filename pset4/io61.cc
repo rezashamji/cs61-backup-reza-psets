@@ -205,7 +205,7 @@ int io61_flush(io61_file* f) {
         ssize_t x = write(f->fd, f->cbuf + alr_written, size-alr_written);
         if (x == -1 && (errno!= EINTR && errno!= EAGAIN)) {
             return -1; 
-        }
+        } 
         
         else if (x == -1) {
             continue;

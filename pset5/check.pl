@@ -255,6 +255,11 @@ sub CMD_KILL ()           { "CMD_KILL" }
       'echo Line | cat | wc -l',
       '1' ],
 
+      [ 'Test PIPE1111',
+      'three-command pipeline',
+      'sh -c "sleep 0.1; /bin/echo Second" & sh -c "sleep 0.05; /bin/echo First" & sleep 0.15',
+      '1' ],
+
     [ 'Test PIPE7',
       'rev in pipeline',
       "$rev f%%.txt | $rev",

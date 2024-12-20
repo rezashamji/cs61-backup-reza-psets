@@ -307,18 +307,35 @@ void run_background(shell_parser conditional){
 }
 
 
+// void run_list(shell_parser sec) {
+//     //at outermost step we loop through all conditionals
+//     auto conditional = sec.first_conditional();
+//     while (conditional) {
+//         bool background = (conditional.op() == TYPE_BACKGROUND);
+//         if (background) {
+//             run_background(conditional);
+//         }
+//         else {
+//             run_conditional(conditional);
+//         }
+//         conditional.next_conditional();
+//     }
+// }
+
+
 void run_list(shell_parser sec) {
-    //at outermost step we loop through all conditionals
-    auto conditional = sec.first_conditional();
-    while (conditional) {
-        bool background = (conditional.op() == TYPE_BACKGROUND);
-        if (background) {
-            run_background(conditional);
+    shell_parser condsec = sec.first_conditional();
+    while (condsec) {
+        if (condsec.op() != TYPE_BACKGROUND) {
+            run_conditional(condsec);
+        } else {
+            pid_t p = fork();
+            assert(p >= 0);
+            if (p == 0) {
+                run_conditional(condsec);
+            }
         }
-        else {
-            run_conditional(conditional);
-        }
-        conditional.next_conditional();
+        condsec.next_conditional();
     }
 }
 
